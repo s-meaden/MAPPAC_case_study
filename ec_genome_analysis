@@ -1,0 +1,102 @@
+
+######## MAPPAC case report ########
+
+#### E. coli isolate genome analysis ####
+
+### 1. Read trimming with trimmomatic ###
+
+trimmomatic PE -basein samplename_R1.fastq.gz -baseout samplename ILLUMINACLIP:adapters.fa:2:30:10:2:keepBothReads SLIDINGWINDOW:3:21 MINLEN:100
+
+
+### 2. Read quality check with fastqc and assemble genome with spades ###
+
+for i in *_1P.fq
+do
+  base=$(basename $i "_1P")
+	fastqc "${base}_1P.fq" "${base}_2P.fq"
+	fastqc "${base}_1U.fq" "${base}_2U.fq"
+
+srun spades.py --pe1-1 $i --pe1-2 "${base}_2P.fq" --pe1-s "${base}_1U.fq" --pe1-s "${base}_2U.fq" -t 16 -o "${base}_SpadesResult" -m 95
+
+done
+
+
+### 3. Removing contigs under 100 bp in length ###
+
+for i in *.fasta
+do
+  base=$(basename $i "_.fasta")
+
+	seqkit seq $i --min-len 100 --out-file "${base}_filt.fasta"
+done
+
+
+### 4. Summarize contig number and genome size ###
+
+for i in *_filt.fasta
+do
+  base=$(basename $i "_filt.fasta")
+  echo $base
+	seqtk size $i
+done
+
+
+### 5. Genome annotation with prokka ###
+
+# where all_fastas is a list of all assembled genome .fasta files
+name=$(sed -n ${SLURM_ARRAY_TASK_ID}p all_fastas)
+
+base=$(basename $name ".fasta")
+
+prokka --cpus $SLURM_CPUS_PER_TASK --outdir "${base}_prokka" --prefix $base --addgenes --force $name
+
+### 6. Plasmid detection from E. coli genome assemblies ###
+
+# where all_fastas is a list of all assembled genome .fasta files
+
+for i in *.fasta
+do
+   base=$(basename $i "_contigs.fasta")
+   echo $base
+   genomad end-to-end $i "${base}_genomad_output" /path/to/genomad_db
+done
+# for plasmid clustering, proceed to "plasmid_cluster_clean.sh"
+
+### 7. CRISPR spacer extraction with minced ###
+# .fasta files are E. coli genome assemblies
+
+for i in *.fasta
+do
+echo $i
+  base=$(basename $i ".fasta")
+	minced -gffFull -spacers $i "${base}_minced.txt" "${base}_minced.gff"
+
+done
+
+
+### 8. CRISPR spacer alignment against E. coli plasmid sequences ###
+
+# determine plasmid .fasta files to be used as plasmid databases
+mg_plasmids=clustered_plasmid_sequences.fna
+ec_plasmids=ec_cluster_seqs.fa
+
+bowtie2-build $mg_plasmids mg_plasmids
+bowtie2-build $ec_plasmids ec_plasmids
+
+for i in *_minced_spacers.fa
+	do 
+	echo $i
+	  base=$(basename $i "_minced_spacers.fa")
+	 echo $base
+
+# map the spacers against metagenome assembled plasmids
+	bowtie2 --rdg 100,100 -x mg_plasmids -U $i -S "${base}_mg_plasmid_spacer_map_output.sam" -p 12 -f
+	samtools view -b -S "${base}_mg_plasmid_spacer_map_output.sam" > "${base}_mg_plasmid_spacer_map_output.bam"
+	samtools fasta "${base}_mg_plasmid_spacer_map_output.bam" > "${base}_mg_plasmid_spacer_map_output.fa"
+
+# map the spacers against E. coli plasmids
+	bowtie2 --rdg 100,100 -x ec_plasmids -U $i -S "${base}_ec_plasmid_spacer_map_output.sam" -p 12 -f
+	samtools view -b -S "${base}_ec_plasmid_spacer_map_output.sam" > "${base}_ec_plasmid_spacer_map_output.bam"
+	samtools fasta "${base}_ec_plasmid_spacer_map_output.bam" > "${base}_ec_plasmid_spacer_map_output.fa"
+done
+
