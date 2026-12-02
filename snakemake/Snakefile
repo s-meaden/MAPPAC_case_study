@@ -1,0 +1,59 @@
+rule all:
+    input:
+        expand("subsampled_reads/{sample}_subsampled_R1.fq.gz", sample=config["samples"])
+
+rule subsample_reads:
+    input:
+        "raw_reads/{sample}_1_fastp_front_trim.fq",
+        "raw_reads/{sample}_2_fastp_front_trim.fq"
+    output:
+        "subsampled_reads/{sample}_subsampled_R1.fq.gz",
+        "subsampled_reads/{sample}_subsampled_R2.fq.gz"
+    params:
+        sample_depth=config["sample_depth"]
+    shell:
+        """
+        seqtk sample -s100 {input[0]} {params.sample_depth} > {output[0]}
+        seqtk sample -s100 {input[1]} {params.sample_depth} > {output[1]}
+        gzip {output[0]}
+        gzip {output[1]}
+        """
+
+rule kraken2_analysis:
+    input:
+        "subsampled_reads/{sample}_subsampled_R1.fq.gz",
+        "subsampled_reads/{sample}_subsampled_R2.fq.gz"
+    output:
+        "kraken_outputs/{sample}_sampling.kraken2",
+        "kraken_reports/{sample}_kraken_report.txt"
+    params:
+        kraken_database=config["kraken_database"],
+        kraken_threads=config["kraken_threads"]
+    shell:
+        """
+        kraken2 --db {params.kraken_database} --threads {params.kraken_threads} \
+        --report {output[1]} \
+        --report-minimizer-data --minimum-hit-groups 2 --use-names --paired \
+        {input[0]} {input[1]} > {output[0]}
+        """
+
+rule aggregate_reports:
+    input:
+        expand("kraken_reports/{sample}_kraken_report.txt", sample=config["samples"])
+    output:
+        "aggregate_kraken_report.txt"
+    run:
+        with open(output[0], 'w') as outfile:
+            # Write header
+            outfile.write("Sample\t" + "\t".join(["Percentage", "Count", "Num_direct", "A",
+                                                    "B", "Rank", "NCBI_taxa", "Sci_name"]) + "\n")
+            # Concatenate individual reports
+            for sample, report_file in zip(config["samples"], input):
+                with open(report_file, 'r') as infile:
+                    # Skip the header line
+                    next(infile)
+                    # Write the sample name and relevant information
+                    for line in infile:
+                        outfile.write(f"{sample}\t{line}")
+
+configfile: "config.yaml"

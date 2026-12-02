@@ -1,0 +1,7 @@
+samples:
+- [patient]_[timepoint]_2nd_pipeline 
+  # Add more samples as needed
+
+sample_depth: 5000 # adjust the sampling depth
+kraken_database: "/path/to/database/kraken/standard"
+kraken_threads: 1
