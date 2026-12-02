@@ -1,0 +1,223 @@
+######## MAPPAC case report ########
+
+#### Metagenome analysis ####
+
+# Loading the required environments need to be adjusted according to the used computing environment.
+
+##### 1. Read trimming with fastp and quality check with fastqc #####
+
+module load fastp
+module load fastqc
+
+for i in $(cat reads.txt)
+do
+  echo $i
+  base=$(basename $i "_1.fq.gz")
+  echo $base
+
+	fastp --in1=$i --in2="${base}_2.fq.gz" --out1="${base}_1_fastp_batch.fq" --out2="${base}_2_fastp_batch.fq" --unpaired1="${base}_1_up_fastp_batch.fq" --unpaired2="${base}_2_up_fastp_batch.fq" --length_required=80 --overrepresentation_analysis --thread=16 --html="${base}_fastp_batch_report.html" --json="${base}_fastp_batch_report.json" --detect_adapter_for_pe --adapter_fasta=adapters.fa
+
+	fastqc "${base}_1_fastp_batch.fq" "${base}_2_fastp_batch.fq"
+	fastqc "${base}_1_up_fastp_batch.fq" fastqc "${base}_2_up_fastp_batch.fq"
+done
+
+### 2. Human read removal with bowtie2 and samtools ###
+
+module load bowtie2
+module load samtools
+
+# make a database of human reference genome
+bowtie2-build host_genome_sequence.fasta GRCh38_noalt_as
+
+# map all the trimmed read against the reference human genome. Collect unmapped for further analysis.
+for i in *_1_fastp_batch.fq
+do
+  echo $i
+  base=$(basename $i "_1_fastp_batch.fq")
+  echo $base
+$i "${base}_2_fastp_batch.fq"
+	bowtie2 -p 8 -x GRCh38_noalt_as -1 $i -2 "${base}_2_fastp_batch.fq" -U "${base}_1_up_fastp_batch.fq","${base}_2_up_fastp_batch.fq" -S "${base}_mapped_and_unmapped.sam"
+	samtools view -bS "${base}_mapped_and_unmapped.sam" > "${base}_mapped_and_unmapped.bam"
+	samtools view -b -f 12 -F 256 "${base}_mapped_and_unmapped.bam" > "${base}_bothReadsUnmapped.bam"
+	samtools sort -n -m 5G -@ 2 "${base}_bothReadsUnmapped.bam" -o "${base}_bothReadsUnmapped_sorted.bam"
+	samtools fastq -@ 8 "${base}_bothReadsUnmapped_sorted.bam" -1 "${base}_fastp_host_removed_R1.fastq.gz" -2 "${base}_fastp_host_removed_R2.fastq.gz" -0 /dev/null -s /dev/null -n
+
+done
+
+##### 3. Error correction and 2nd trimming  ###
+
+module load spades
+module load fastqc
+module load fastp
+
+# sequencing read error correction (only)
+
+for i in *_fastp_host_removed_R1.fastq.gz
+do
+echo $i
+  base=$(basename $i "_fastp_host_removed_R1.fastq.gz")
+  echo $base
+srun metaspades.py --only-error-correction  --pe1-1 $i --pe1-2 "${base}_fastp_host_removed_R2.fastq.gz" -t 16 -o "${base}_fastp_hostrem_ErrorCor" -m 295
+
+# file renaming with sample
+
+cd "${base}_fastp_hostrem_ErrorCor"
+for j in *
+do
+    mv $j "${base}_${j}"
+done
+cd ..
+
+done
+
+# quality check for the error-corrected reads
+# move all error-corrected read files into a new directory and run:
+
+for i in *_R1.fastq.gz
+do
+  echo $i
+  base=$(basename $i "_R1.fastq.gz")
+  echo $base
+  
+fastqc $i "${base}_R2.fastq.gz"
+done
+
+
+# 2nd trimming 5' ends
+
+for i in *_R1.fastq.gz
+do
+  echo $i
+  base=$(basename $i "_R1.fastq.gz")
+  echo $base
+
+	fastp -D -A --in1=$i --in2="${base}_R2.fastq.gz" --out1="${base}_1_fastp_front_trim.fq" --out2="${base}_2_fastp_front_trim.fq" --length_required=80 --overrepresentation_analysis --thread=16 --html="${base}_fastp_front_trim.html" --json="${base}_fastp_front_trim.json" --trim_front1=14 --trim_front2=14
+
+	fastqc "${base}_1_fastp_front_trim.fq" "${base}_2_fastp_front_trim.fq"
+
+done
+
+
+### 4. Microbial community composition: read subsampling with seqtk and taxonomic assessment with kraken2 ###
+# This step is using Snakemake pipeline for subsampling reads and subsequent kraken run. The required files are in separate snakemake directory.
+
+
+### 5. Metagenome co-assembly with spades ###
+
+
+# using reads from step 3
+
+# on command line:
+# concatenate all read1's to one file
+cat *_1_fastp_front_trim.fq > patient_2nd_all_1_fastp_front_trim.fq
+# concatenate all read2's to one file
+cat *_2_fastp_front_trim.fq > patient_2nd_all_2_fastp_front_trim.fq 
+
+# co-assembly by using all reads from all timepoints. 
+# Only-assembler used as error correction was performed at step 3
+
+module load spades
+
+for sample in patient_2nd_all_1_fastp_front_trim.fq
+do
+echo $sample
+  base=$(basename $sample "_1_fastp_front_trim.fq")
+  echo $base
+	srun metaspades.py --only-assembler --pe1-1 $sample --pe1-2 "${base}_2_fastp_front_trim.fq"  -t 8 -o "${base}_MetaSpadesResult_v1" -m 345
+done
+
+
+### 6. Assessing metagenomic contig coverage with bowtie2 ###
+
+# using spades output _contigs.fasta as reference metagenome
+
+module load bowtie2
+module load samtools
+module load coverm
+
+# build bowtie reference database for read mapping
+bowtie2-build /path/patient_2nd_contigs.fasta refmetagenome
+
+# mapping reads per sample against reference metagenome co-assembly
+# readfiles is a list of fastp front trimmed read1 files
+for i in $(cat readfiles)
+do
+  echo $base
+  base=$(basename $i "_1_fastp_front_trim.fq")
+	bowtie2 -x refmetagenome --no-unal -1 $i -2 "${base}_2_fastp_front_trim.fq" -S "${base}_output.sam" -p 12
+ samtools view -bS "${base}_output.sam" > "${base}_output.bam"
+ samtools sort -m 5G "${base}_output.bam" -o "${base}_mapping_result_sorted.bam"
+
+done
+
+# summarize contig coverage from .bam files using coverm
+coverm contig -b *_mapping_result_sorted.bam -m metabat -o patient_2nd_coverm_metabat
+
+
+
+### 7. Metagenome binning and completeness with metabat and checkM ###
+
+module load metabat
+module load checkm
+
+# co-assembled metagenome
+m=/path/patient_2nd_contigs.fasta
+
+# create a coverage table from the .bam files for metabat
+jgi_summarize_bam_contig_depths --outputDepth patient_2nd_all_depth.txt *_mapping_result_sorted.bam
+d=patient_2nd_all_depth.txt
+
+# metagenome binning with metabat
+metabat2 -i $m -a $d -o patient_2nd_bins/bin
+
+# Assesing MAG completeness
+checkm lineage_wf -x fa -t 16 patient_2nd_bins/bin patient_2nd_checkM 
+
+### 8. Identifying metagenomic plasmids with genomad ###
+
+module load genomad
+
+m=/path/patient_2nd_contigs.fasta
+
+genomad end-to-end $m patient_2nd_genomad_output /path/genomad_db
+
+
+### 9. Plasmid clustering and characterization ###
+
+# Clustering of metagenomic plasmid sequences and E. coli isolate plasmids was performed as shown in: plasmid_cluster_clean.sh
+
+# Clustered  plasmid sequences where characterized with NextFlow COPLA pipeline available at: https://github.com/s-meaden/nf-copla
+
+### 10. Measuring plasmid abundance ###
+
+# mapping of subsampled reads (from step 4) on clustered plasmid sequences
+
+module load bowtie2
+module load samtools
+module load coverm
+
+bowtie2-build patient_clustered_plasmid_sequences.fna patient_clustered_plasmids
+
+for i in *_R1.fq.gz
+do
+  echo $base
+  base=$(basename $i "_R1.fq.gz")
+bowtie2 -x patient_clustered_plasmids --no-unal -1 $i -2 "${base}_R2.fq.gz" -S "${base}_output.sam" -p 12
+
+ samtools view -bS "${base}_output.sam" > "${base}_output.bam"
+
+ samtools sort -m 5G "${base}_output.bam" -o "${base}_mapping_result_sorted.bam"
+
+done
+
+# produce a plasmid coverage table from the .bam files
+coverm contig -b *_mapping_result_sorted.bam -m metabat -o patient_2nd_subsampled_plasmid_coverm_metabat
+
+
+### 11. Identifying resistance genes from with ResFinder ###
+
+module load resfinder
+
+python -m resfinder -o patient_2nd_all_resfinder_output  -l 0.6 -t 0.8 --acquired -ifa patient_2nd_contigs.fasta
+
+
